@@ -29,6 +29,7 @@ import java.io.Writer;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
@@ -635,16 +636,27 @@ public abstract class PassiveListenerTestTemplate extends ClientTestTemplate {
             return;
         }
         try (Control a = new Control(); OpenStore aStore = new OpenStore(a, "a.txt", "A-1;")) {
+            // Until the server gives the port back the listener is still open and takes the
+            // connection into its backlog. One that races the close is reset rather than refused:
+            // either way nobody accepted it, and the listener is gone.
             long deadline = System.currentTimeMillis() + 5000;
-            boolean refused = false;
-            while (!refused) {
+            boolean closed = false;
+            while (!closed) {
                 try (Socket stray = new Socket()) {
                     stray.connect(new InetSocketAddress("127.0.0.1", aStore.port), 1000);
-                    assertTrue("the listener is still open 5 s after the accept", System.currentTimeMillis() < deadline);
+                    assertTrue("the listener is still open 5 s after the accept",
+                            System.currentTimeMillis() < deadline);
                     Thread.sleep(20);
-                } catch (ConnectException expected) {
-                    refused = true;
+                } catch (SocketException refusedOrReset) {
+                    closed = true;
                 }
+            }
+            // with the listener closed and nobody holding the port, a connection is refused
+            try (Socket stray = new Socket()) {
+                stray.connect(new InetSocketAddress("127.0.0.1", aStore.port), 1000);
+                fail("a connection to the released port was taken");
+            } catch (ConnectException expected) {
+                // refused
             }
             assertEquals(226, aStore.finish("A-2"));
         }
