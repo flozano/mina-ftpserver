@@ -155,6 +155,30 @@ public interface DataConnectionConfiguration {
     }
 
     /**
+     * Whether a passive listener is closed, and its port returned to the pool, as soon as the
+     * session's data connection has been accepted from it, rather than when the transfer ends.
+     * <p>
+     * A passive listener serves exactly one data connection: the next transfer needs a new
+     * PASV/EPSV. Kept open for the rest of the transfer, it holds a port of the pool that nobody can
+     * use, for as long as the transfer lasts, and with a small pool a few slow transfers are enough
+     * to make every other session's PASV wait or fail. The accepted connection does not need the
+     * listener, and the port can be bound again while that connection is still open.
+     * <p>
+     * The port is released only once the connection has passed the passive IP check, when that is
+     * enabled; a connection that fails it is closed and the port released as before. After the
+     * release, a further connection to the same port is refused while no session holds it, and
+     * otherwise reaches the session that does, where the passive IP check applies to it as to any
+     * other. With the listener kept open, it would have waited unaccepted until the transfer ended.
+     * <p>
+     * Applies when passive ports are not multiplexed. Defaults to <code>false</code>.
+     *
+     * @return <code>true</code> to release the passive port once its data connection is accepted
+     */
+    default boolean isPassiveReleasePortOnAccept() {
+        return false;
+    }
+
+    /**
      * Request a passive port. Will block until a port is available
      * @return A free passive part
      */

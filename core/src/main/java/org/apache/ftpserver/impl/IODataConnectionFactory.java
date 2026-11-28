@@ -68,6 +68,14 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
 
     boolean passive = false;
 
+    /**
+     * Whether {@link #port} has already gone back to the pool although the transfer it was given for
+     * is still running; see {@link DataConnectionConfiguration#isPassiveReleasePortOnAccept()}. The
+     * port number is kept for the log lines of that transfer, but it is no longer this session's:
+     * releasing it again could free it from under another session that has since been given it.
+     */
+    private boolean passivePortReleased = false;
+
     boolean secure = false;
 
     private boolean isZip = false;
@@ -131,7 +139,7 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
                 if (passiveConnectionService != null && passiveReservation != null) {
                     passiveConnectionService.cancel(passiveReservation);
                 }
-            } else if (port > 0) {
+            } else if (port > 0 && !passivePortReleased) {
                 dcc.releasePassivePort(port);
             }
         }
@@ -140,6 +148,7 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
         passiveConnectionService = null;
         passive = false;
         port = 0;
+        passivePortReleased = false;
 
         // reset request time
         requestTime = 0L;
@@ -285,6 +294,35 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
             address = null;
             throw new DataConnectionException("Failed to initate passive data connection: " + ex.getMessage(), ex);
         }
+    }
+
+    /**
+     * Closes the passive listener and gives its port back to the pool, once the one data connection
+     * it serves has been accepted; see {@link DataConnectionConfiguration#isPassiveReleasePortOnAccept()}.
+     * <p>
+     * The listener is closed before the port is released, so that the next session given the port
+     * can bind it. If closing fails the port is kept, and released by {@link #closeDataConnection()}
+     * at the end of the transfer as before: released while still bound, it would only make the next
+     * session's bind fail.
+     */
+    private void releasePassivePortAfterAccept(DataConnectionConfiguration dataConfig) {
+        if (passivePortReleased || port <= 0) {
+            return;
+        }
+        if (servSoc != null) {
+            try {
+                servSoc.close();
+            } catch (IOException ex) {
+                LOG.warn("Could not close the passive listener on port {} after its data connection was accepted;"
+                        + " keeping the port until the transfer ends", port, ex);
+                return;
+            }
+            servSoc = null;
+        }
+        passivePortReleased = true;
+        dataConfig.releasePassivePort(port);
+        LOG.info("Passive port released on accept: session={} user={} passivePort={}",
+                session != null ? session.getSessionId() : null, userName(), port);
     }
 
     /**
@@ -493,6 +531,10 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
                         closeDataConnection();
                         return null;
                     }
+                }
+
+                if (dataConfig.isPassiveReleasePortOnAccept() && !isMultiplexEnabled(dataConfig)) {
+                    releasePassivePortAfterAccept(dataConfig);
                 }
 
                 DataConnectionConfiguration dataCfg = session.getListener().getDataConnectionConfiguration();
