@@ -251,6 +251,10 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
                 throw new DataConnectionException("Cannot find an available passive port.");
             }
             port = passivePort;
+            // The session holds this port from here on. If binding its listener fails below, the
+            // catch calls closeDataConnection(), which only gives a port back for a passive
+            // session: without this the port would be lost to the pool for good.
+            passive = true;
 
             // open passive server socket and get parameters
             if (secure) {
