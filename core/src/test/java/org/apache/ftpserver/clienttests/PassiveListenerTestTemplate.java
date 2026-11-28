@@ -26,18 +26,27 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
+import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.apache.ftpserver.DataConnectionConfiguration;
 import org.apache.ftpserver.DataConnectionConfigurationFactory;
+import org.apache.ftpserver.FtpServerFactory;
 
 /**
  * Scenarios around a session that asks for a passive port while it still holds one it has not
- * used, run with and without {@link DataConnectionConfigurationFactory#setPassiveReuseUnusedListener}.
+ * used, run with and without {@link DataConnectionConfigurationFactory#setPassiveReuseUnusedListener},
+ * and around when a passive port goes back to the pool, with and without
+ * {@link DataConnectionConfigurationFactory#setPassiveReleasePortOnAccept}.
  * <p>
  * The control connections are raw sockets, so that commands can be sent without waiting for their
  * replies, as some clients do. Everything is ordered explicitly: no scenario depends on timing.
@@ -47,6 +56,8 @@ public abstract class PassiveListenerTestTemplate extends ClientTestTemplate {
     /** Two passive ports: when a session gives one back, the next session to ask gets it. */
     private static final String PASSIVE_PORTS = "23071-23072";
 
+    private static final Set<Integer> PORTS = new HashSet<>(Arrays.asList(23071, 23072));
+
     private static final Pattern PASV_PORT = Pattern.compile("\\((\\d+),(\\d+),(\\d+),(\\d+),(\\d+),(\\d+)\\)");
 
     private static final Pattern EPSV_PORT = Pattern.compile("\\(\\|\\|\\|(\\d+)\\|\\)");
@@ -54,12 +65,18 @@ public abstract class PassiveListenerTestTemplate extends ClientTestTemplate {
     /** Whether the server re-advertises an unused passive listener. */
     protected abstract boolean reuse();
 
+    /** Whether the server gives a passive port back as soon as its data connection is accepted. */
+    protected boolean releaseOnAccept() {
+        return false;
+    }
+
     @Override
     protected DataConnectionConfigurationFactory createDataConnectionConfigurationFactory() {
         DataConnectionConfigurationFactory factory = new DataConnectionConfigurationFactory();
         factory.setMultiplexPassivePorts(false);
         factory.setPassivePorts(PASSIVE_PORTS);
         factory.setPassiveReuseUnusedListener(reuse());
+        factory.setPassiveReleasePortOnAccept(releaseOnAccept());
         // a STOR whose data connection never comes gives up after 2 s
         factory.setIdleTime(2);
         return factory;
@@ -68,6 +85,15 @@ public abstract class PassiveListenerTestTemplate extends ClientTestTemplate {
     @Override
     protected boolean isConnectClient() {
         return false;
+    }
+
+    private PassivePortAccounting accounting;
+
+    @Override
+    protected FtpServerFactory createServer() throws Exception {
+        FtpServerFactory serverFactory = super.createServer();
+        accounting = PassivePortAccounting.install(serverFactory);
+        return serverFactory;
     }
 
     /** A raw control connection. */
@@ -125,6 +151,11 @@ public abstract class PassiveListenerTestTemplate extends ClientTestTemplate {
             return -1;
         }
 
+        /** Drops the control connection without QUIT, as a client that crashes or loses its network does. */
+        void drop() throws IOException {
+            socket.close();
+        }
+
         /** QUIT, so that the server closes the session (and gives its port back) promptly. */
         @Override
         public void close() throws IOException {
@@ -156,10 +187,43 @@ public abstract class PassiveListenerTestTemplate extends ClientTestTemplate {
 
     @Override
     protected void tearDown() throws Exception {
-        if (server != null && !server.isStopped()) {
-            awaitNoSessions();
+        try {
+            if (server != null && !server.isStopped()) {
+                awaitNoSessions();
+                awaitEveryPortFree();
+                accounting.assertInStep();
+            }
+        } finally {
+            // stop the server and clean up even when a check above fails
+            super.tearDown();
         }
-        super.tearDown();
+    }
+
+    /**
+     * Once every session is gone, each port of the pool must be free again, exactly once: a port
+     * that was never given back is lost to the pool for good. Retried for a while, because the
+     * server gives a session's port back when it closes the session, which can trail the session's
+     * disappearance from the listener.
+     */
+    protected void awaitEveryPortFree() throws InterruptedException {
+        DataConnectionConfiguration pool = server.getListener("default").getDataConnectionConfiguration();
+        long deadline = System.currentTimeMillis() + 5000;
+        for (;;) {
+            Set<Integer> reserved = new HashSet<>();
+            int port;
+            while ((port = pool.requestPassivePort()) > 0) {
+                assertTrue("port " + port + " handed out twice", reserved.add(port));
+            }
+            for (int p : reserved) {
+                pool.releasePassivePort(p);
+            }
+            if (reserved.equals(PORTS)) {
+                return;
+            }
+            assertTrue("ports still held after every session ended: free " + reserved + " of " + PORTS,
+                    System.currentTimeMillis() < deadline);
+            Thread.sleep(20);
+        }
     }
 
     protected static int code(String reply) {
@@ -388,5 +452,214 @@ public abstract class PassiveListenerTestTemplate extends ClientTestTemplate {
             c.send("PASV");
             c.readPassivePort();
         }
+    }
+
+    /* ---- when a passive port goes back to the pool ---- */
+
+    /** A STOR whose data connection is open and has carried part of the file, but not all of it. */
+    protected final class OpenStore implements Closeable {
+        final Control control;
+        final int port;
+        final Socket data;
+
+        OpenStore(Control control, String name, String firstPart) throws IOException {
+            this.control = control;
+            control.send("PASV");
+            this.port = control.readPassivePort();
+            this.data = new Socket();
+            data.connect(new InetSocketAddress("127.0.0.1", port), 10000);
+            data.getOutputStream().write(firstPart.getBytes(StandardCharsets.UTF_8));
+            data.getOutputStream().flush();
+            control.send("STOR " + name);
+            assertEquals(150, code(control.readReply()));
+        }
+
+        /** Sends the rest of the file and returns the reply that ends the STOR. */
+        int finish(String lastPart) throws IOException {
+            OutputStream out = data.getOutputStream();
+            out.write(lastPart.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            data.shutdownOutput();
+            return code(control.readReply());
+        }
+
+        @Override
+        public void close() throws IOException {
+            data.close();
+        }
+    }
+
+    /**
+     * PASV on <code>control</code> until it is granted, for up to 5 s. The server gives a port back
+     * on accept shortly after the STOR's 150, so a PASV sent just after that reply may still find
+     * the port held.
+     */
+    protected static int pasvWithin5s(Control control) throws Exception {
+        long deadline = System.currentTimeMillis() + 5000;
+        for (;;) {
+            control.send("PASV");
+            String reply = control.readReply();
+            if (code(reply) == 227) {
+                Matcher pasv = PASV_PORT.matcher(reply);
+                assertTrue(reply, pasv.find());
+                return Integer.parseInt(pasv.group(5)) * 256 + Integer.parseInt(pasv.group(6));
+            }
+            assertEquals(reply, 425, code(reply));
+            assertTrue("no passive port within 5 s", System.currentTimeMillis() < deadline);
+            Thread.sleep(20);
+        }
+    }
+
+    /**
+     * A transfer keeps its port only until its data connection is accepted, with the release; until
+     * it ends, without. Here A's transfer is still running when C asks for the last port.
+     */
+    public void testAPortIsFreeAgainWhileItsTransferRuns() throws Exception {
+        try (Control a = new Control(); Control b = new Control(); Control c = new Control();
+                OpenStore aStore = new OpenStore(a, "a.txt", "A-1;")) {
+            b.send("PASV");
+            int bPort = b.readPassivePort();
+
+            if (releaseOnAccept()) {
+                int cPort = pasvWithin5s(c);
+                assertEquals("B and C hold the two ports between them",
+                        PORTS, new HashSet<>(Arrays.asList(bPort, cPort)));
+                // C transfers on its port while A's transfer is still running
+                try (Socket cData = connectAndSend(cPort, "C-DATA")) {
+                    assertEquals(226, store(c, "c.txt"));
+                }
+                assertEquals("C-DATA", stored("c.txt"));
+            } else {
+                assertTrue("A holds its port, so B gets the other", bPort != aStore.port);
+                assertEquals("both ports are held, A's until its transfer ends", 425, c.command("PASV"));
+            }
+
+            try (Socket bData = connectAndSend(bPort, "B-DATA")) {
+                assertEquals(226, store(b, "b.txt"));
+            }
+            assertEquals(226, aStore.finish("A-2"));
+        }
+        assertEquals("A-1;A-2", stored("a.txt"));
+        assertEquals("B-DATA", stored("b.txt"));
+    }
+
+    /**
+     * The port A gave back on accept now belongs to B or C. When A's transfer then ends, A must not
+     * give it back a second time: that would free it from under its new owner, and the next session
+     * to ask would be given a port another session is using.
+     */
+    public void testAReleasedPortIsNotReleasedAgainWhenItsTransferEnds() throws Exception {
+        assertReleasedPortStaysWithItsNewOwner(aStore -> {
+            assertEquals(226, aStore.finish("A-2"));
+            assertEquals(200, aStore.control.command("NOOP"));
+            assertEquals("A-1;A-2", stored("a.txt"));
+        });
+    }
+
+    /** As above, when A's client resets the data connection in the middle of the transfer. */
+    public void testAReleasedPortIsNotReleasedAgainWhenItsTransferIsReset() throws Exception {
+        assertReleasedPortStaysWithItsNewOwner(aStore -> {
+            aStore.data.setSoLinger(true, 0);
+            aStore.data.close();
+            int reply = code(aStore.control.readReply());
+            assertTrue("a reset transfer fails, got " + reply, reply == 426 || reply == 551);
+            assertEquals(200, aStore.control.command("NOOP"));
+        });
+    }
+
+    /**
+     * As above, when A's control connection is lost in the middle of the transfer. The session is
+     * closed from the network side while its STOR is still running, so the data connection is
+     * closed twice, by each side, concurrently.
+     */
+    public void testAReleasedPortIsNotReleasedAgainWhenItsSessionIsLost() throws Exception {
+        assertReleasedPortStaysWithItsNewOwner(aStore -> {
+            aStore.control.drop();
+            long deadline = System.currentTimeMillis() + 5000;
+            while (server.getListener("default").getActiveSessions().size() > 3
+                    && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20);
+            }
+            assertEquals("A's session is closed", 3, server.getListener("default").getActiveSessions().size());
+        });
+    }
+
+    private interface EndOfTransfer {
+        void end(OpenStore aStore) throws Exception;
+    }
+
+    private void assertReleasedPortStaysWithItsNewOwner(EndOfTransfer endOfA) throws Exception {
+        if (!releaseOnAccept()) {
+            // without the release A holds its port until the transfer ends: nobody else can have it
+            return;
+        }
+        try (Control a = new Control(); Control b = new Control(); Control c = new Control();
+                Control d = new Control()) {
+            int bPort;
+            int cPort;
+            try (OpenStore aStore = new OpenStore(a, "a.txt", "A-1;")) {
+                bPort = pasvWithin5s(b);
+                cPort = pasvWithin5s(c);
+                assertEquals("B and C hold the two ports between them",
+                        PORTS, new HashSet<>(Arrays.asList(bPort, cPort)));
+
+                endOfA.end(aStore);
+            }
+
+            // Nothing may have freed B's or C's port. A double release would do so within
+            // milliseconds of the end of A's transfer; keep asking for a while to catch a late one.
+            long until = System.currentTimeMillis() + 500;
+            do {
+                assertEquals("B and C still hold both ports", 425, d.command("PASV"));
+                Thread.sleep(20);
+            } while (System.currentTimeMillis() < until);
+
+            try (Socket bData = connectAndSend(bPort, "B-DATA"); Socket cData = connectAndSend(cPort, "C-DATA")) {
+                assertEquals(226, store(b, "b.txt"));
+                assertEquals(226, store(c, "c.txt"));
+            }
+            assertEquals("B-DATA", stored("b.txt"));
+            assertEquals("C-DATA", stored("c.txt"));
+
+            // and with B's and C's transfers done, D can have a port again
+            d.send("PASV");
+            d.readPassivePort();
+        }
+    }
+
+    /**
+     * Once the port is given back, a further connection to it while no session holds it is
+     * refused, and the transfer it was given for is not disturbed.
+     */
+    public void testAFurtherConnectionToAReleasedPortIsRefused() throws Exception {
+        if (!releaseOnAccept()) {
+            return;
+        }
+        try (Control a = new Control(); OpenStore aStore = new OpenStore(a, "a.txt", "A-1;")) {
+            // Until the server gives the port back the listener is still open and takes the
+            // connection into its backlog. One that races the close is reset rather than refused:
+            // either way nobody accepted it, and the listener is gone.
+            long deadline = System.currentTimeMillis() + 5000;
+            boolean closed = false;
+            while (!closed) {
+                try (Socket stray = new Socket()) {
+                    stray.connect(new InetSocketAddress("127.0.0.1", aStore.port), 1000);
+                    assertTrue("the listener is still open 5 s after the accept",
+                            System.currentTimeMillis() < deadline);
+                    Thread.sleep(20);
+                } catch (SocketException refusedOrReset) {
+                    closed = true;
+                }
+            }
+            // with the listener closed and nobody holding the port, a connection is refused
+            try (Socket stray = new Socket()) {
+                stray.connect(new InetSocketAddress("127.0.0.1", aStore.port), 1000);
+                fail("a connection to the released port was taken");
+            } catch (ConnectException expected) {
+                // refused
+            }
+            assertEquals(226, aStore.finish("A-2"));
+        }
+        assertEquals("A-1;A-2", stored("a.txt"));
     }
 }

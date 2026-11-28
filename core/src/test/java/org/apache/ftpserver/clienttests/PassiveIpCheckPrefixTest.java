@@ -47,7 +47,8 @@ public class PassiveIpCheckPrefixTest extends ClientTestTemplate {
 
     private static final Pattern PASV_PORT = Pattern.compile("\\((\\d+),(\\d+),(\\d+),(\\d+),(\\d+),(\\d+)\\)");
 
-    private FTPClient control;
+    /** The control connection, which sends PASV and STOR. */
+    protected FTPClient control;
 
     /** The IPv4 prefix length for this test, from its name: ...Prefix24 or ...Prefix32. */
     private int prefixLength() {

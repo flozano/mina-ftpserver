@@ -54,6 +54,7 @@ public class DataConnectionConfigurationFactory {
     private int passiveIpCheckIpv4PrefixLength = 32;
     private int passiveIpCheckIpv6PrefixLength = 128;
     private boolean passiveReuseUnusedListener = false;
+    private boolean passiveReleasePortOnAccept = false;
     private boolean implicitSsl;
     private boolean multiplexPassivePorts;
     private int maxTotalPassiveReservations;
@@ -77,7 +78,8 @@ public class DataConnectionConfigurationFactory {
                 passiveAddress, passivePorts,
                 passiveExternalAddress, passiveIpCheck, implicitSsl, multiplexPassivePorts,
                 maxTotalPassiveReservations, passiveIpCheckIpv4PrefixLength,
-                passiveIpCheckIpv6PrefixLength, passiveReuseUnusedListener);
+                passiveIpCheckIpv6PrefixLength, passiveReuseUnusedListener,
+                passiveReleasePortOnAccept);
     }
     /*
      * (Non-Javadoc)
@@ -285,6 +287,25 @@ public class DataConnectionConfigurationFactory {
      */
     public boolean isPassiveReuseUnusedListener() {
         return passiveReuseUnusedListener;
+    }
+
+    /**
+     * Sets whether a passive listener is closed, and its port returned to the pool, as soon as its
+     * data connection has been accepted, instead of when the transfer ends.
+     *
+     * @param release <code>true</code> to release the port once its data connection is accepted
+     * @see DataConnectionConfiguration#isPassiveReleasePortOnAccept()
+     */
+    public void setPassiveReleasePortOnAccept(boolean release) {
+        this.passiveReleasePortOnAccept = release;
+    }
+
+    /**
+     * @return Whether a passive port is released once its data connection is accepted
+     * @see DataConnectionConfiguration#isPassiveReleasePortOnAccept()
+     */
+    public boolean isPassiveReleasePortOnAccept() {
+        return passiveReleasePortOnAccept;
     }
 
     /**
