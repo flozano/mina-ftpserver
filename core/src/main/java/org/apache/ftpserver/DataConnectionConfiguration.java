@@ -136,6 +136,28 @@ public interface DataConnectionConfiguration {
     }
 
     /**
+     * The IPv4 prefix length the passive IP check applies to the data connection of this session's
+     * passive listener, in place of {@link #getPassiveIpCheckIpv4PrefixLength()}. It is looked up when
+     * the listener is opened, by PASV or EPSV, and kept with it: the check a passive port applies is
+     * that of the session listening on it.
+     * <p>
+     * A prefix shorter than {@link #getPassiveIpCheckIpv4PrefixLength()} admits addresses the
+     * listener's own prefix would not. Such a connection is still refused when another user is logged
+     * in on the listener from exactly its address: a client connecting to a passive port it was given
+     * earlier, which another session now listens on, connects from there. A longer prefix only rejects
+     * more.
+     * <p>
+     * Only applies when {@link #isPassiveIpCheck()} is enabled. IPv6 keeps
+     * {@link #getPassiveIpCheckIpv6PrefixLength()}.
+     *
+     * @param session The session opening the passive listener
+     * @return The IPv4 prefix length, 0 to 32; by default {@link #getPassiveIpCheckIpv4PrefixLength()}
+     */
+    default int getPassiveIpCheckIpv4PrefixLength(FtpSession session) {
+        return getPassiveIpCheckIpv4PrefixLength();
+    }
+
+    /**
      * Whether a PASV/EPSV that arrives while the session still holds an unused passive listener
      * re-advertises that listener instead of closing it and binding a new port.
      * <p>

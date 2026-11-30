@@ -34,9 +34,11 @@ import org.apache.ftpserver.DataConnectionConfiguration;
 import org.apache.ftpserver.DataConnectionException;
 import org.apache.ftpserver.ftplet.DataConnection;
 import org.apache.ftpserver.ftplet.FtpException;
+import org.apache.ftpserver.ftplet.User;
 import org.apache.ftpserver.listener.Listener;
 import org.apache.ftpserver.ssl.ClientAuth;
 import org.apache.ftpserver.ssl.SslConfiguration;
+import org.apache.mina.core.session.IoSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -75,6 +77,13 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
      * releasing it again could free it from under another session that has since been given it.
      */
     private boolean passivePortReleased = false;
+
+    /**
+     * The IPv4 prefix length of the passive IP check for this session's passive listener, looked up
+     * when the listener was opened; -1 when none is open. See
+     * {@link DataConnectionConfiguration#getPassiveIpCheckIpv4PrefixLength(org.apache.ftpserver.ftplet.FtpSession)}.
+     */
+    private int passiveIpCheckIpv4PrefixLength = -1;
 
     boolean secure = false;
 
@@ -149,6 +158,7 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
         passive = false;
         port = 0;
         passivePortReleased = false;
+        passiveIpCheckIpv4PrefixLength = -1;
 
         // reset request time
         requestTime = 0L;
@@ -235,6 +245,7 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
                 passiveReservation = passiveConnectionService.register(clientAddress);
                 port = passiveReservation.getPort();
                 passive = true;
+                passiveIpCheckIpv4PrefixLength = dataCfg.getPassiveIpCheckIpv4PrefixLength(session.getFtpletSession());
                 requestTime = System.currentTimeMillis();
 
                 logPassiveGrant("reserved");
@@ -255,6 +266,8 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
             // catch calls closeDataConnection(), which only gives a port back for a passive
             // session: without this the port would be lost to the pool for good.
             passive = true;
+            // the check this listener applies is that of the session it is opened for
+            passiveIpCheckIpv4PrefixLength = dataCfg.getPassiveIpCheckIpv4PrefixLength(session.getFtpletSession());
 
             // open passive server socket and get parameters
             if (secure) {
@@ -523,18 +536,9 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
 
                 logPassiveAccept();
 
-                if (dataConfig.isPassiveIpCheck() && !session.getListener().isProxyProtocol()) {
-                    // When proxy protocol is active, the socket address doesn't match
-                    // the PROXY-provided client address — skip the check.
-                    InetAddress remoteAddress = ((InetSocketAddress) session.getRemoteAddress()).getAddress();
-                    InetAddress dataSocketAddress = dataSoc.getInetAddress();
-
-                    if (!isSameAddressForPassiveIpCheck(remoteAddress, dataSocketAddress, dataConfig)) {
-                        LOG.warn("Passive IP Check failed. Closing data connection from " + dataSocketAddress +
-                            " as it does not match the expected address " + remoteAddress);
-                        closeDataConnection();
-                        return null;
-                    }
+                if (!isPassiveDataSourceAccepted(dataConfig)) {
+                    closeDataConnection();
+                    return null;
                 }
 
                 if (dataConfig.isPassiveReleasePortOnAccept() && !isMultiplexEnabled(dataConfig)) {
@@ -715,29 +719,116 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
                 control != null ? control.getHostAddress() : "<unknown>",
                 sincePasvMillis,
                 acceptWaitMillis);
+    }
 
-        // Deliberately independent of passiveIpCheck, which defaults to false: with that guard
-        // off we would otherwise keep no record at all of a data
-        // connection arriving from somewhere other than the session that asked for it.
-        // Use the same comparison the check itself uses, so this warning predicts exactly what
-        // enabling passiveIpCheck would reject. A plain equals() would report IPv4-mapped IPv6 and
-        // IPv4 forms of one address as a mismatch, which the check tolerates — over-reporting that
-        // would make this log misleading precisely when it is being used to decide whether the
-        // check is safe to turn on.
-        DataConnectionConfiguration dataConfig = session.getListener().getDataConnectionConfiguration();
-        if (dataAddress != null && control != null
-                && !isSameAddressForPassiveIpCheck(control, dataAddress, dataConfig)) {
-            boolean checkEnabled = dataConfig.isPassiveIpCheck();
-            LOG.warn("Passive data connection SOURCE MISMATCH: session={} user={} passivePort={} "
-                            + "arrived from {} but this session's control connection is {} "
-                            + "(passiveIpCheck={} - connection {})",
-                    session.getSessionId(),
-                    userName(),
-                    port,
-                    dataAddress.getHostAddress(),
-                    control.getHostAddress(),
-                    checkEnabled,
-                    checkEnabled ? "will be rejected" : "IS BEING USED");
+    /**
+     * The passive IP check: whether the data connection just accepted may serve this session.
+     * <p>
+     * Its address must share the leading bits of the control connection's, as many as the prefix
+     * this listener was opened with (see
+     * {@link DataConnectionConfiguration#getPassiveIpCheckIpv4PrefixLength(org.apache.ftpserver.ftplet.FtpSession)}).
+     * When that prefix is shorter than the listener's own and only it admits the address, the
+     * connection is refused all the same if another user is logged in on this listener from exactly
+     * that address: it is then most likely a data connection meant for that user's session.
+     * <p>
+     * Every data connection that does not come from exactly the control connection's address is
+     * logged as a SOURCE MISMATCH, with the prefix applied and the outcome, whether the check is
+     * enabled or not: what a prefix lets through stays visible, and with the check off there would
+     * otherwise be no record at all of a data connection from somewhere else.
+     */
+    private boolean isPassiveDataSourceAccepted(DataConnectionConfiguration dataConfig) {
+        InetAddress data = dataSoc.getInetAddress();
+        InetAddress control = controlAddress();
+        if (isSameAddressForPassiveIpCheck(control, data)) {
+            return true;
+        }
+
+        if (!dataConfig.isPassiveIpCheck() || session.getListener().isProxyProtocol()) {
+            // Behind PROXY protocol the data socket's address is the proxy's, not the client's
+            // that the control connection reports: the check cannot be made.
+            if (data != null && control != null) {
+                logSourceMismatch(data, control, dataConfig.isPassiveIpCheck()
+                        ? "passiveIpCheck=true, not applied behind PROXY protocol"
+                        : "passiveIpCheck=false", "IS BEING USED");
+            }
+            return true;
+        }
+
+        int listenerPrefix = dataConfig.getPassiveIpCheckIpv4PrefixLength();
+        int ipv6Prefix = dataConfig.getPassiveIpCheckIpv6PrefixLength();
+        int prefix = passiveIpCheckIpv4PrefixLength >= 0 ? passiveIpCheckIpv4PrefixLength : listenerPrefix;
+        String applied = prefix == listenerPrefix
+                ? "passiveIpCheck=true, prefix /" + prefix
+                : "passiveIpCheck=true, prefix /" + prefix + " of this session, listener /" + listenerPrefix;
+
+        if (!isSameAddressForPassiveIpCheck(control, data, prefix, ipv6Prefix)) {
+            logSourceMismatch(data, control, applied, "rejected");
+            LOG.warn("Passive IP Check failed. Closing data connection from " + data
+                    + " as it does not match the expected address " + control);
+            return false;
+        }
+
+        if (!isSameAddressForPassiveIpCheck(control, data, listenerPrefix, ipv6Prefix)) {
+            String otherUser = otherUserLoggedInFrom(data);
+            if (otherUser != null) {
+                logSourceMismatch(data, control, applied, "rejected, " + otherUser + " is logged in from there");
+                LOG.warn("Passive IP Check failed. Closing data connection from " + data
+                        + ": only this session's prefix /" + prefix + " admits it, and " + otherUser
+                        + " is logged in from that address");
+                return false;
+            }
+        }
+
+        logSourceMismatch(data, control, applied, "accepted");
+        return true;
+    }
+
+    private void logSourceMismatch(InetAddress data, InetAddress control, String check, String outcome) {
+        LOG.warn("Passive data connection SOURCE MISMATCH: session={} user={} passivePort={} "
+                        + "arrived from {} but this session's control connection is {} ({}) - connection {}",
+                session.getSessionId(),
+                userName(),
+                port,
+                data != null ? data.getHostAddress() : "<unknown>",
+                control != null ? control.getHostAddress() : "<unknown>",
+                check,
+                outcome);
+    }
+
+    /**
+     * The name of a user other than this session's who is logged in on this listener from exactly
+     * <code>address</code>, or <code>null</code> if there is none. A client that connects to a
+     * passive port it was given earlier, which another session now listens on, connects from there.
+     * Only this listener's sessions are looked at: a client is only ever given ports of the listener
+     * it is connected to.
+     * <p>
+     * The sessions are read from the listener's acceptor, without the listener's lock: stopping the
+     * listener holds that lock while it waits for every session to close, and closing this session
+     * takes this factory's lock, which the caller holds. If they cannot be read, the answer is
+     * "someone", so the connection is refused rather than let through unchecked.
+     */
+    private String otherUserLoggedInFrom(InetAddress address) {
+        User own = session.getUser();
+        try {
+            for (IoSession managed : session.getService().getManagedSessions().values()) {
+                if (managed.getId() == session.getId()) {
+                    continue;
+                }
+                FtpIoSession other = new FtpIoSession(managed, serverContext);
+                User user = other.getUser();
+                if (user == null || (own != null && own.getName().equalsIgnoreCase(user.getName()))) {
+                    continue;
+                }
+                SocketAddress remote = other.getRemoteAddress();
+                if (remote instanceof InetSocketAddress
+                        && isSameAddressForPassiveIpCheck(((InetSocketAddress) remote).getAddress(), address)) {
+                    return user.getName();
+                }
+            }
+            return null;
+        } catch (RuntimeException ex) {
+            LOG.warn("Could not read this listener's sessions; refusing the data connection from {}", address, ex);
+            return "<unknown user>";
         }
     }
 
@@ -755,12 +846,6 @@ public class IODataConnectionFactory implements ServerDataConnectionFactory {
      */
     static boolean isSameAddressForPassiveIpCheck(InetAddress expected, InetAddress actual) {
         return isSameAddressForPassiveIpCheck(expected, actual, 32, 128);
-    }
-
-    private static boolean isSameAddressForPassiveIpCheck(InetAddress expected, InetAddress actual,
-            DataConnectionConfiguration config) {
-        return isSameAddressForPassiveIpCheck(expected, actual, config.getPassiveIpCheckIpv4PrefixLength(),
-                config.getPassiveIpCheckIpv6PrefixLength());
     }
 
     /**
